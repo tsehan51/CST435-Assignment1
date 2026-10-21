@@ -1,0 +1,33 @@
+{
+    "tasks": [
+        {
+            "type": "cppbuild",
+            "label": "C/C++: cl.exe build benchmark",
+            "command": "cl.exe",
+            "args": [
+                "/Zi",
+                "/EHsc",
+                "/nologo",
+                "/std:c++17",
+                "/O2",
+                "/Fe${fileDirname}\\benchmark.exe",
+                "${fileDirname}\\main.cpp",
+                "${fileDirname}\\Data.cpp",
+                "${fileDirname}\\DecisionTree.cpp",
+                "${fileDirname}\\RandomForest.cpp"
+            ],
+            "options": {
+                "cwd": "${fileDirname}"
+            },
+            "problemMatcher": [
+                "$msCompile"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "detail": "Builds the full Random Forest benchmark (all sources linked together)."
+        }
+    ],
+    "version": "2.0.0"
+}
