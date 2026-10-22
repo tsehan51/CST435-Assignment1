@@ -2,6 +2,52 @@
     "tasks": [
         {
             "type": "cppbuild",
+            "label": "C/C++: g++ build benchmark",
+            "command": "g++.exe",
+            "args": [
+                "-O3",
+                "-std=c++17",
+                "${fileDirname}\\main.cpp",
+                "${fileDirname}\\Data.cpp",
+                "${fileDirname}\\DecisionTree.cpp",
+                "${fileDirname}\\RandomForest.cpp",
+                "-o",
+                "${fileDirname}\\main.exe"
+            ],
+            "options": {
+                "cwd": "${fileDirname}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "detail": "Builds the Random Forest benchmark using g++ with -O3 optimization."
+        },
+        {
+            "type": "cppbuild",
+            "label": "C/C++: g++ build split_dataset",
+            "command": "g++.exe",
+            "args": [
+                "-O3",
+                "-std=c++17",
+                "${fileDirname}\\split_dataset.cpp",
+                "-o",
+                "${fileDirname}\\split_dataset.exe"
+            ],
+            "options": {
+                "cwd": "${fileDirname}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": "build",
+            "detail": "Builds the split_dataset tool using g++ with -O3 optimization."
+        },
+        {
+            "type": "cppbuild",
             "label": "C/C++: cl.exe build benchmark",
             "command": "cl.exe",
             "args": [
@@ -10,7 +56,7 @@
                 "/nologo",
                 "/std:c++17",
                 "/O2",
-                "/Fe${fileDirname}\\benchmark.exe",
+                "/Fe${fileDirname}\\main.exe",
                 "${fileDirname}\\main.cpp",
                 "${fileDirname}\\Data.cpp",
                 "${fileDirname}\\DecisionTree.cpp",
@@ -24,9 +70,9 @@
             ],
             "group": {
                 "kind": "build",
-                "isDefault": true
+                "isDefault": false
             },
-            "detail": "Builds the full Random Forest benchmark (all sources linked together)."
+            "detail": "Builds the Random Forest benchmark using MSVC cl.exe."
         }
     ],
     "version": "2.0.0"

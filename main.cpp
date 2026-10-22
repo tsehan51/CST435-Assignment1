@@ -4,10 +4,10 @@
 #include <thread>
 #include <mutex>
 #include <cmath>
+#include <iomanip>
 #include "include/RandomForest.h"
 
 // ======================= Benchmark configuration =======================
-const std::string DATASET_PATH = "cardio_dataset.csv";
 // Number of features in dataset (exclude id column)
 const int NUM_FEATURES = 12;
 const int NUM_TREES = 100;
@@ -20,6 +20,20 @@ const int NUM_THREADS = 2;
 // Repetitions per execution mode
 const int RUNS = 5;
 const bool VERBOSE_TREE_LOGS = false;
+
+// Multi-dataset experiment configuration:
+// Set RUN_ALL_DATASETS = true to benchmark across all datasets in DATASET_PATHS.
+// Set to false to only run SINGLE_DATASET_PATH.
+const bool RUN_ALL_DATASETS = true;
+
+const std::string SINGLE_DATASET_PATH = "cardio_dataset.csv";
+
+const std::vector<std::string> DATASET_PATHS = {
+    "cardio_10k.csv",
+    "cardio_25k.csv",
+    "cardio_50k.csv",
+    "cardio_70k.csv"
+};
 // =======================================================================
 
 std::mutex logMutex;
@@ -30,9 +44,27 @@ struct RunResult
     double accuracy;
 };
 
+struct BenchmarkResult
+{
+    std::string datasetPath;
+    int totalSamples = 0;
+    int trainSamples = 0;
+    int testSamples = 0;
+    double meanSeqTime = 0.0;
+    double stddevSeqTime = 0.0;
+    double meanParTime = 0.0;
+    double stddevParTime = 0.0;
+    double speedup = 0.0;
+    double efficiency = 0.0;
+    double meanSeqAcc = 0.0;
+    double meanParAcc = 0.0;
+    double maxAccDiff = 0.0;
+    bool correct = false;
+};
+
 // Worker function implementing Static Cyclic (Even/Odd) scheduling
 // Thread 0 builds even trees (0, 2, 4, ...)
-// Thread 1 builds trees (1, 3, 5, ...)
+// Thread 1 builds odd trees (1, 3, 5, ...)
 void worker_thread(int thread_id, int total_threads, int num_trees,
                    RandomForest &rf, Data &trainData)
 {
@@ -95,6 +127,7 @@ RunResult runParallel(int num_trees, int num_threads,
 
 static double mean(const std::vector<double> &v)
 {
+    if (v.empty()) return 0.0;
     double sum = 0.0;
     for (double x : v)
         sum += x;
@@ -112,22 +145,29 @@ static double stddev(const std::vector<double> &v)
     return std::sqrt(acc / (v.size() - 1));
 }
 
-int main()
+// Benchmark a single dataset
+BenchmarkResult benchmarkDataset(const std::string &datasetPath,
+                                int num_trees, int num_threads,
+                                int runs)
 {
-    // Load the dataset
-    std::cout << "Loading dataset: " << DATASET_PATH << "...\n";
+    BenchmarkResult res;
+    res.datasetPath = datasetPath;
+
+    std::cout << "\n=======================================================\n";
+    std::cout << "Loading dataset: " << datasetPath << "...\n";
     Data allData(true, 70000, NUM_FEATURES);
-    allData.readCSV(DATASET_PATH);
+    allData.readCSV(datasetPath);
     int n = allData.getSampleSize();
     if (n == 0)
     {
-        std::cerr << "No data loaded - check the dataset path.\n";
-        return 1;
+        std::cerr << "No data loaded - check dataset path: " << datasetPath << "\n";
+        return res;
     }
+    res.totalSamples = n;
     std::cout << "Loaded " << n << " samples with "
               << allData.getFeatureSize() << " features.\n";
 
-    // Data spliting (80/20)
+    // Data splitting (80/20)
     // Identical split on every run and every laptop.
     std::vector<int> trainIdx, testIdx;
     trainIdx.reserve(n);
@@ -139,34 +179,31 @@ int main()
         else
             trainIdx.push_back(i);
     }
+    res.trainSamples = (int)trainIdx.size();
+    res.testSamples = (int)testIdx.size();
+
     Data trainData = allData.makeSubset(trainIdx);
     Data testData = allData.makeSubset(testIdx);
-    std::cout << "Train samples: " << trainIdx.size()
-              << " | Test samples: " << testIdx.size() << "\n";
+    std::cout << "Train samples: " << res.trainSamples
+              << " | Test samples: " << res.testSamples << "\n";
 
     // Runs repetitions of each mode
     std::vector<double> seqTimes, parTimes, seqAccs, parAccs;
-    std::cout << "\n=============== BENCHMARK RUNS ===============\n";
-    for (int run = 0; run < RUNS; ++run)
+    std::cout << "\n--- Benchmark Runs (" << runs << " repetitions) ---\n";
+    for (int run = 0; run < runs; ++run)
     {
-        std::cout << "\n--- Run " << (run + 1) << "/" << RUNS << " ---\n";
+        std::cout << "  [Run " << (run + 1) << "/" << runs << "] ";
 
         RunResult seq, par;
         if (run % 2 == 0)
         {
-            std::cout << "[1/2] Sequential execution...\n";
-            seq = runSequential(NUM_TREES, trainData, testData);
-            std::cout << "[2/2] Parallel execution (" << NUM_THREADS
-                      << " threads, even/odd cyclic)...\n";
-            par = runParallel(NUM_TREES, NUM_THREADS, trainData, testData);
+            seq = runSequential(num_trees, trainData, testData);
+            par = runParallel(num_trees, num_threads, trainData, testData);
         }
         else
         {
-            std::cout << "[1/2] Parallel execution (" << NUM_THREADS
-                      << " threads, even/odd cyclic)...\n";
-            par = runParallel(NUM_TREES, NUM_THREADS, trainData, testData);
-            std::cout << "[2/2] Sequential execution...\n";
-            seq = runSequential(NUM_TREES, trainData, testData);
+            par = runParallel(num_trees, num_threads, trainData, testData);
+            seq = runSequential(num_trees, trainData, testData);
         }
 
         seqTimes.push_back(seq.seconds);
@@ -174,48 +211,125 @@ int main()
         seqAccs.push_back(seq.accuracy);
         parAccs.push_back(par.accuracy);
 
-        std::cout << "  Sequential : " << seq.seconds << " s | accuracy "
-                  << seq.accuracy << "%\n";
-        std::cout << "  Parallel   : " << par.seconds << " s | accuracy "
-                  << par.accuracy << "%\n";
-        std::cout << "  Run speedup: " << (seq.seconds / par.seconds) << "x\n";
+        std::cout << "Seq: " << std::fixed << std::setprecision(3) << seq.seconds << "s ("
+                  << std::setprecision(2) << seq.accuracy << "%) | "
+                  << "Par: " << std::setprecision(3) << par.seconds << "s ("
+                  << std::setprecision(2) << par.accuracy << "%) | "
+                  << "Speedup: " << std::setprecision(2) << (seq.seconds / par.seconds) << "x\n";
     }
 
-    // Check accuracy of the 2 forest from both mode to ensure they are identical
+    // Check accuracy diff
     double maxAccDiff = 0.0;
-    for (int i = 0; i < RUNS; ++i)
+    for (int i = 0; i < runs; ++i)
     {
         maxAccDiff = std::max(maxAccDiff, std::fabs(seqAccs[i] - parAccs[i]));
     }
-    bool correct = maxAccDiff < 1e-9;
+    res.correct = (maxAccDiff < 1e-9);
+    res.maxAccDiff = maxAccDiff;
 
-    // Perform aggregate statistics
-    double meanSeq = mean(seqTimes);
-    double meanPar = mean(parTimes);
-    double speedup = meanSeq / meanPar;
-    double efficiency = (speedup / NUM_THREADS) * 100.0;
+    res.meanSeqTime = mean(seqTimes);
+    res.stddevSeqTime = stddev(seqTimes);
+    res.meanParTime = mean(parTimes);
+    res.stddevParTime = stddev(parTimes);
+    res.speedup = res.meanSeqTime / res.meanParTime;
+    res.efficiency = (res.speedup / num_threads) * 100.0;
+    res.meanSeqAcc = mean(seqAccs);
+    res.meanParAcc = mean(parAccs);
 
-    std::cout << "\n============ BENCHMARK SUMMARY ============\n";
-    std::cout << "Dataset        : " << DATASET_PATH << " ("
-              << trainIdx.size() << " train / " << testIdx.size()
-              << " test)\n";
-    std::cout << "Configuration  : " << NUM_TREES << " trees, max depth "
-              << MAX_DEPTH << ", " << NUM_THREADS << " threads, " << RUNS
-              << " runs\n";
-    std::cout << "-------------------------------------------\n";
-    std::cout << "Sequential time (Ts)  : " << meanSeq << " s  (std dev "
-              << stddev(seqTimes) << " s)\n";
-    std::cout << "Parallel time   (Tp)  : " << meanPar << " s  (std dev "
-              << stddev(parTimes) << " s)\n";
-    std::cout << "Speedup (S = Ts/Tp)   : " << speedup << "x\n";
-    std::cout << "Parallel efficiency   : " << efficiency << "%\n";
-    std::cout << "-------------------------------------------\n";
-    std::cout << "Sequential accuracy   : " << mean(seqAccs) << "%\n";
-    std::cout << "Parallel accuracy     : " << mean(parAccs) << "%\n";
-    std::cout << "Max accuracy diff     : " << maxAccDiff
-              << " -> correctness check: " << (correct ? "PASS" : "FAIL")
-              << "\n";
-    std::cout << "===========================================\n";
+    std::cout << "\n--- Dataset Summary: " << datasetPath << " ---\n";
+    std::cout << "Sequential time (Ts)  : " << std::fixed << std::setprecision(4)
+              << res.meanSeqTime << " s (std dev " << res.stddevSeqTime << " s)\n";
+    std::cout << "Parallel time   (Tp)  : " << res.meanParTime << " s (std dev "
+              << res.stddevParTime << " s)\n";
+    std::cout << "Speedup (S = Ts/Tp)   : " << std::setprecision(2) << res.speedup << "x\n";
+    std::cout << "Parallel efficiency   : " << std::setprecision(2) << res.efficiency << "%\n";
+    std::cout << "Sequential accuracy   : " << std::setprecision(2) << res.meanSeqAcc << "%\n";
+    std::cout << "Parallel accuracy     : " << res.meanParAcc << "%\n";
+    std::cout << "Correctness check     : " << (res.correct ? "PASS" : "FAIL") << "\n";
+    std::cout << "=======================================================\n";
+
+    return res;
+}
+
+int main(int argc, char* argv[])
+{
+    std::vector<std::string> datasetsToRun;
+
+    if (argc > 1)
+    {
+        std::string arg = argv[1];
+        if (arg == "all" || arg == "--all")
+        {
+            datasetsToRun = DATASET_PATHS;
+        }
+        else
+        {
+            datasetsToRun.push_back(arg);
+        }
+    }
+    else
+    {
+        if (RUN_ALL_DATASETS)
+        {
+            datasetsToRun = DATASET_PATHS;
+        }
+        else
+        {
+            datasetsToRun.push_back(SINGLE_DATASET_PATH);
+        }
+    }
+
+    std::cout << "=======================================================\n";
+    std::cout << "       RANDOM FOREST BENCHMARK (DATASET SCALING)       \n";
+    std::cout << "=======================================================\n";
+    std::cout << "Configuration:\n";
+    std::cout << "  Trees: " << NUM_TREES << " | Max Depth: " << MAX_DEPTH << "\n";
+    std::cout << "  Threads: " << NUM_THREADS << " (Static Cyclic Even/Odd)\n";
+    std::cout << "  Runs per dataset: " << RUNS << "\n";
+    std::cout << "  Datasets to benchmark: " << datasetsToRun.size() << "\n";
+
+    std::vector<BenchmarkResult> results;
+    for (const auto &path : datasetsToRun)
+    {
+        BenchmarkResult r = benchmarkDataset(path, NUM_TREES, NUM_THREADS, RUNS);
+        if (r.totalSamples > 0)
+        {
+            results.push_back(r);
+        }
+    }
+
+    if (results.size() > 1)
+    {
+        std::cout << "\n\n";
+        std::cout << "================================ MULTI-DATASET SCALABILITY SUMMARY ================================\n";
+        std::cout << std::left << std::setw(18) << "Dataset"
+                  << std::right << std::setw(9) << "Samples"
+                  << std::right << std::setw(17) << "Train / Test"
+                  << std::right << std::setw(15) << "Seq Time (Ts)"
+                  << std::right << std::setw(15) << "Par Time (Tp)"
+                  << std::right << std::setw(11) << "Speedup"
+                  << std::right << std::setw(13) << "Efficiency"
+                  << std::right << std::setw(10) << "Accuracy"
+                  << std::right << std::setw(10) << "Status"
+                  << "\n";
+        std::cout << std::string(108, '-') << "\n";
+
+        for (const auto &r : results)
+        {
+            std::string splitInfo = std::to_string(r.trainSamples) + " / " + std::to_string(r.testSamples);
+            std::cout << std::left << std::setw(18) << r.datasetPath
+                      << std::right << std::setw(9) << r.totalSamples
+                      << std::right << std::setw(17) << splitInfo
+                      << std::right << std::setw(13) << std::fixed << std::setprecision(3) << r.meanSeqTime << " s"
+                      << std::right << std::setw(13) << std::fixed << std::setprecision(3) << r.meanParTime << " s"
+                      << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.speedup << "x"
+                      << std::right << std::setw(12) << std::fixed << std::setprecision(1) << r.efficiency << "%"
+                      << std::right << std::setw(9) << std::fixed << std::setprecision(2) << r.meanParAcc << "%"
+                      << std::right << std::setw(10) << (r.correct ? "PASS" : "FAIL")
+                      << "\n";
+        }
+        std::cout << std::string(108, '=') << "\n";
+    }
 
     return 0;
 }
