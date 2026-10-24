@@ -6,6 +6,9 @@
 #include <cmath>
 #include <iomanip>
 #include <string>
+#include <fstream>
+#include <streambuf>
+#include <algorithm>
 #include "include/RandomForest.h"
 
 // ======================= Benchmark Configuration =======================
@@ -17,6 +20,9 @@ const int MAX_DEPTH = 10;
 // Repetitions per execution mode for statistical stability (mean & std dev)
 const int RUNS = 5;
 const bool VERBOSE_TREE_LOGS = false;
+
+// Default output file to save experiment results (.txt)
+const std::string DEFAULT_OUTPUT_FILE = "experiment_results.txt";
 
 // 1. Thread Scalability Configuration (Strong Scaling)
 // Scales across thread counts on the full dataset (cardio_70k.csv)
@@ -39,6 +45,91 @@ const bool RUN_THREAD_SCALING = true;
 const bool RUN_DATASET_SCALING = true;
 // =======================================================================
 
+// Custom streambuf that duplicates stream output to two destinations (e.g., console and file)
+class TeeBuffer : public std::streambuf
+{
+public:
+    TeeBuffer(std::streambuf *sb1, std::streambuf *sb2)
+        : sb1_(sb1), sb2_(sb2) {}
+
+protected:
+    int_type overflow(int_type c) override
+    {
+        if (traits_type::eq_int_type(c, traits_type::eof()))
+            return traits_type::not_eof(c);
+
+        char_type ch = traits_type::to_char_type(c);
+        bool err = false;
+        if (sb1_ && traits_type::eq_int_type(sb1_->sputc(ch), traits_type::eof()))
+            err = true;
+        if (sb2_ && traits_type::eq_int_type(sb2_->sputc(ch), traits_type::eof()))
+            err = true;
+
+        return err ? traits_type::eof() : c;
+    }
+
+    int sync() override
+    {
+        int const r1 = sb1_ ? sb1_->pubsync() : 0;
+        int const r2 = sb2_ ? sb2_->pubsync() : 0;
+        return (r1 == 0 && r2 == 0) ? 0 : -1;
+    }
+
+    std::streamsize xsputn(const char_type *s, std::streamsize count) override
+    {
+        std::streamsize w1 = sb1_ ? sb1_->sputn(s, count) : count;
+        std::streamsize w2 = sb2_ ? sb2_->sputn(s, count) : count;
+        return std::min(w1, w2);
+    }
+
+private:
+    std::streambuf *sb1_;
+    std::streambuf *sb2_;
+};
+
+// RAII helper to mirror std::cout to a file while ensuring proper restoration and cleanup
+class ScopedCoutTee
+{
+public:
+    ScopedCoutTee(std::ostream &stream, const std::string &filePath)
+        : targetStream_(stream),
+          oldBuf_(stream.rdbuf()),
+          file_(filePath, std::ios::out | std::ios::trunc),
+          teeBuf_(oldBuf_, file_.is_open() ? file_.rdbuf() : nullptr),
+          filePath_(filePath)
+    {
+        if (file_.is_open())
+        {
+            targetStream_.rdbuf(&teeBuf_);
+        }
+        else
+        {
+            std::cerr << "Warning: Could not open output file '" << filePath
+                      << "' for writing experiment results.\n";
+        }
+    }
+
+    ~ScopedCoutTee()
+    {
+        targetStream_.rdbuf(oldBuf_);
+        if (file_.is_open())
+        {
+            file_.flush();
+            file_.close();
+        }
+    }
+
+    bool isOpen() const { return file_.is_open(); }
+    const std::string &getFilePath() const { return filePath_; }
+
+private:
+    std::ostream &targetStream_;
+    std::streambuf *oldBuf_;
+    std::ofstream file_;
+    TeeBuffer teeBuf_;
+    std::string filePath_;
+};
+
 std::mutex logMutex;
 
 struct RunResult
@@ -52,8 +143,6 @@ struct ThreadScalabilityResult
     int threadCount = 1;
     double meanParTime = 0.0;
     double stddevParTime = 0.0;
-    double speedup = 0.0;
-    double efficiency = 0.0;
     double meanAccuracy = 0.0;
     double maxAccDiff = 0.0;
     bool correct = false;
@@ -70,8 +159,6 @@ struct DatasetBenchmarkResult
     double stddevSeqTime = 0.0;
     double meanParTime = 0.0;
     double stddevParTime = 0.0;
-    double speedup = 0.0;
-    double efficiency = 0.0;
     double meanSeqAcc = 0.0;
     double meanParAcc = 0.0;
     double maxAccDiff = 0.0;
@@ -204,7 +291,7 @@ bool loadAndSplitDataset(const std::string &datasetPath,
 // =======================================================================
 // EXPERIMENT 1: Thread Scalability Analysis (Strong Scaling)
 // Scales p = 1, 2, 4, 6, 8, 12 on a fixed problem size (cardio_70k.csv)
-// Calculates Speedup S(p) = Ts / Tp(p) and Efficiency E(p) = S(p)/p * 100%
+// Measures parallel execution time and accuracy across CPU thread counts
 // =======================================================================
 void runThreadScalabilityExperiment(const std::string &datasetPath,
                                     const std::vector<int> &threadCounts,
@@ -213,7 +300,7 @@ void runThreadScalabilityExperiment(const std::string &datasetPath,
 {
     std::cout << "\n========================================================================\n";
     std::cout << "       EXPERIMENT 1: THREAD SCALABILITY ANALYSIS (STRONG SCALING)       \n";
-    std::cout << "           Speedup and Efficiency Across CPU Thread Counts (p)          \n";
+    std::cout << "             Execution Time Across CPU Thread Counts (p)                \n";
     std::cout << "========================================================================\n";
 
     Data trainData, testData;
@@ -265,12 +352,8 @@ void runThreadScalabilityExperiment(const std::string &datasetPath,
             parTimes.push_back(res.seconds);
             parAccs.push_back(res.accuracy);
 
-            double currentSpeedup = meanSeqTime / res.seconds;
-            double currentEfficiency = (currentSpeedup / t) * 100.0;
             std::cout << "  [Run " << (r + 1) << "/" << runs << "] Time: "
-                      << std::fixed << std::setprecision(4) << res.seconds << " s | Speedup: "
-                      << std::setprecision(2) << currentSpeedup << "x | Efficiency: "
-                      << std::setprecision(1) << currentEfficiency << "% | Accuracy: "
+                      << std::fixed << std::setprecision(4) << res.seconds << " s | Accuracy: "
                       << std::setprecision(2) << res.accuracy << "%\n";
         }
 
@@ -278,8 +361,6 @@ void runThreadScalabilityExperiment(const std::string &datasetPath,
         r.threadCount = t;
         r.meanParTime = mean(parTimes);
         r.stddevParTime = stddev(parTimes);
-        r.speedup = meanSeqTime / r.meanParTime;
-        r.efficiency = (r.speedup / t) * 100.0;
         r.meanAccuracy = mean(parAccs);
         r.maxAccDiff = std::fabs(r.meanAccuracy - meanSeqAcc);
         r.correct = (r.maxAccDiff < 1e-9);
@@ -289,24 +370,22 @@ void runThreadScalabilityExperiment(const std::string &datasetPath,
 
     // Print Formatted Thread Scalability Table
     std::cout << "\n\n";
-    std::cout << "================================ THREAD SCALABILITY SUMMARY ================================\n";
+    std::cout << "=========================== THREAD SCALABILITY SUMMARY ===========================\n";
     std::cout << "Dataset: " << datasetPath << " | Trees: " << num_trees
               << " | Sequential Baseline (Ts): " << std::fixed << std::setprecision(4) << meanSeqTime << " s\n";
-    std::cout << std::string(96, '-') << "\n";
+    std::cout << std::string(76, '-') << "\n";
     std::cout << std::left  << std::setw(14) << "Threads (p)"
-              << std::right << std::setw(20) << "Par Time Tp (s)"
-              << std::right << std::setw(16) << "Speedup S(p)"
-              << std::right << std::setw(18) << "Efficiency E(p)"
+              << std::right << std::setw(20) << "Execution Time (s)"
+              << std::right << std::setw(16) << "Std Dev (s)"
               << std::right << std::setw(14) << "Accuracy"
               << std::right << std::setw(12) << "Status"
               << "\n";
-    std::cout << std::string(96, '-') << "\n";
+    std::cout << std::string(76, '-') << "\n";
 
     // Sequential reference line
-    std::cout << std::left  << std::setw(14) << "1 (Seq Ref)"
+    std::cout << std::left  << std::setw(14) << "Seq Baseline"
               << std::right << std::setw(20) << (std::to_string(meanSeqTime).substr(0, 6) + " s")
-              << std::right << std::setw(16) << "1.00x"
-              << std::right << std::setw(18) << "100.0%"
+              << std::right << std::setw(16) << (std::to_string(stddevSeqTime).substr(0, 6) + " s")
               << std::right << std::setw(13) << std::fixed << std::setprecision(2) << meanSeqAcc << "%"
               << std::right << std::setw(12) << "BASELINE"
               << "\n";
@@ -315,46 +394,17 @@ void runThreadScalabilityExperiment(const std::string &datasetPath,
     {
         std::cout << std::left  << std::setw(14) << r.threadCount
                   << std::right << std::setw(20) << (std::to_string(r.meanParTime).substr(0, 6) + " s")
-                  << std::right << std::setw(15) << std::fixed << std::setprecision(2) << r.speedup << "x"
-                  << std::right << std::setw(17) << std::fixed << std::setprecision(1) << r.efficiency << "%"
+                  << std::right << std::setw(16) << (std::to_string(r.stddevParTime).substr(0, 6) + " s")
                   << std::right << std::setw(13) << std::fixed << std::setprecision(2) << r.meanAccuracy << "%"
                   << std::right << std::setw(12) << (r.correct ? "PASS" : "FAIL")
                   << "\n";
     }
-    std::cout << std::string(96, '=') << "\n";
-
-    // Amdahl's Law and Scalability Insights
-    std::cout << "\n[SCALABILITY & AMDAHL'S LAW INSIGHTS]\n";
-    std::cout << " 1. Physical Cores vs Simultaneous Multithreading (SMT):\n";
-    std::cout << "    - For thread counts p <= 6 (physical cores), speedup scales near-linearly with high efficiency.\n";
-    std::cout << "    - For thread counts p > 6 (hyperthreading / SMT logical cores), speedup continues to increase\n";
-    std::cout << "      at a lower marginal rate because sibling threads contend for the same execution pipeline.\n";
-    std::cout << " 2. Parallel Efficiency (Amdahl's Law):\n";
-    std::cout << "    - Efficiency E(p) = (S(p) / p) * 100%. Peak efficiency is at low thread counts.\n";
-    std::cout << "    - As p increases, parallel overhead (thread creation, context switching, memory bus contention)\n";
-    std::cout << "      causes efficiency to taper off, as predicted by Amdahl's Law.\n";
-    std::cout << " 3. Correctness Verification:\n";
-    std::cout << "    - Deterministic seeding (baseSeed + treeIndex) guarantees that parallel execution\n";
-    std::cout << "      produces bit-identical Decision Trees to sequential execution across all thread counts.\n";
-
-    // CSV format for report / matplotlib plotting
-    std::cout << "\n[REPORT / PLOTTING CSV DATA]\n";
-    std::cout << "Threads,ExecutionTime_s,Speedup,Efficiency_pct\n";
-    std::cout << "1," << std::fixed << std::setprecision(4) << meanSeqTime << ",1.00,100.0\n";
-    for (const auto &r : results)
-    {
-        std::cout << r.threadCount << ","
-                  << std::fixed << std::setprecision(4) << r.meanParTime << ","
-                  << std::setprecision(2) << r.speedup << ","
-                  << std::setprecision(1) << r.efficiency << "\n";
-    }
-    std::cout << "------------------------------------------------------------------------\n";
+    std::cout << std::string(76, '=') << "\n";
 }
 
 // =======================================================================
 // EXPERIMENT 2: Dataset Scalability Analysis (Problem Scaling)
 // Scales dataset size (10k, 25k, 50k, 70k) with fixed thread count
-// Demonstrates Gustafson's Law: larger workloads yield higher speedup
 // =======================================================================
 void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPaths,
                                      int num_threads,
@@ -363,7 +413,7 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
 {
     std::cout << "\n========================================================================\n";
     std::cout << "       EXPERIMENT 2: DATASET SCALABILITY ANALYSIS (PROBLEM SCALING)     \n";
-    std::cout << "          Speedup Across Dataset Sizes (Gustafson's Law Analysis)       \n";
+    std::cout << "                   Performance Across Dataset Sizes                     \n";
     std::cout << "========================================================================\n";
     std::cout << "Configuration:\n";
     std::cout << "  Fixed Threads: " << num_threads << " (Static Cyclic Round-Robin)\n";
@@ -407,8 +457,7 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
                       << "Seq: " << std::fixed << std::setprecision(3) << seq.seconds << "s ("
                       << std::setprecision(2) << seq.accuracy << "%) | "
                       << "Par: " << std::setprecision(3) << par.seconds << "s ("
-                      << std::setprecision(2) << par.accuracy << "%) | "
-                      << "Speedup: " << std::setprecision(2) << (seq.seconds / par.seconds) << "x\n";
+                      << std::setprecision(2) << par.accuracy << "%)\n";
         }
 
         DatasetBenchmarkResult res;
@@ -421,8 +470,6 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
         res.stddevSeqTime = stddev(seqTimes);
         res.meanParTime = mean(parTimes);
         res.stddevParTime = stddev(parTimes);
-        res.speedup = res.meanSeqTime / res.meanParTime;
-        res.efficiency = (res.speedup / num_threads) * 100.0;
         res.meanSeqAcc = mean(seqAccs);
         res.meanParAcc = mean(parAccs);
 
@@ -440,20 +487,18 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
     if (results.size() > 1)
     {
         std::cout << "\n\n";
-        std::cout << "================================ MULTI-DATASET SCALABILITY SUMMARY ================================\n";
+        std::cout << "=========================== MULTI-DATASET SCALABILITY SUMMARY ===========================\n";
         std::cout << "Fixed Threads: " << num_threads << " | Trees: " << num_trees << " | Depth: " << MAX_DEPTH << "\n";
-        std::cout << std::string(112, '-') << "\n";
+        std::cout << std::string(86, '-') << "\n";
         std::cout << std::left  << std::setw(18) << "Dataset"
                   << std::right << std::setw(9)  << "Samples"
                   << std::right << std::setw(17) << "Train / Test"
                   << std::right << std::setw(16) << "Seq Time (Ts)"
                   << std::right << std::setw(16) << "Par Time (Tp)"
-                  << std::right << std::setw(12) << "Speedup"
-                  << std::right << std::setw(14) << "Efficiency"
                   << std::right << std::setw(14) << "Accuracy"
                   << std::right << std::setw(12) << "Status"
                   << "\n";
-        std::cout << std::string(112, '-') << "\n";
+        std::cout << std::string(86, '-') << "\n";
 
         for (const auto &r : results)
         {
@@ -463,17 +508,15 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
                       << std::right << std::setw(17) << splitInfo
                       << std::right << std::setw(14) << std::fixed << std::setprecision(3) << r.meanSeqTime << " s"
                       << std::right << std::setw(14) << std::fixed << std::setprecision(3) << r.meanParTime << " s"
-                      << std::right << std::setw(11) << std::fixed << std::setprecision(2) << r.speedup << "x"
-                      << std::right << std::setw(13) << std::fixed << std::setprecision(1) << r.efficiency << "%"
                       << std::right << std::setw(13) << std::fixed << std::setprecision(2) << r.meanParAcc << "%"
                       << std::right << std::setw(12) << (r.correct ? "PASS" : "FAIL")
                       << "\n";
         }
-        std::cout << std::string(112, '=') << "\n";
+        std::cout << std::string(86, '=') << "\n";
 
-        std::cout << "\n[DATASET SCALABILITY INSIGHTS (GUSTAFSON'S LAW)]\n";
-        std::cout << " - As dataset size grows (10k -> 70k), computation time increases while multithreading\n";
-        std::cout << "   synchronization overhead remains relatively fixed, leading to higher efficiency and speedup.\n";
+        std::cout << "\n[DATASET SCALABILITY INSIGHTS]\n";
+        std::cout << " - As dataset size grows (10k -> 70k), computation time increases proportionally for both\n";
+        std::cout << "   sequential and parallel modes, while parallel execution consistently achieves lower latency.\n";
     }
 }
 
@@ -482,33 +525,23 @@ void runDatasetScalabilityExperiment(const std::vector<std::string> &datasetPath
 // =======================================================================
 int main(int argc, char* argv[])
 {
-    unsigned int hwThreads = std::thread::hardware_concurrency();
-
-    std::cout << "========================================================================\n";
-    std::cout << "      PARALLEL RANDOM FOREST BENCHMARK & SCALABILITY SUITE              \n";
-    std::cout << "========================================================================\n";
-    std::cout << "CPU Hardware Concurrency: " << hwThreads << " threads detected\n";
-    std::cout << "Default Thread Counts   : ";
-    for (size_t i = 0; i < THREAD_COUNTS.size(); ++i)
-    {
-        std::cout << THREAD_COUNTS[i] << (i + 1 < THREAD_COUNTS.size() ? ", " : "\n");
-    }
-
     bool doThreadScaling = RUN_THREAD_SCALING;
     bool doDatasetScaling = RUN_DATASET_SCALING;
     std::string customDataset = "";
+    std::string outputFile = DEFAULT_OUTPUT_FILE;
 
-    if (argc > 1)
+    for (int i = 1; i < argc; ++i)
     {
-        std::string arg = argv[1];
+        std::string arg = argv[i];
         if (arg == "--help" || arg == "-h")
         {
             std::cout << "\nUsage:\n";
-            std::cout << "  main.exe                : Run full benchmark suite (Thread + Dataset scaling)\n";
-            std::cout << "  main.exe --threads      : Run Thread Scalability analysis (p = 1, 2, 4, 6, 8, 12)\n";
-            std::cout << "  main.exe --datasets     : Run Dataset Scalability analysis (10k, 25k, 50k, 70k)\n";
-            std::cout << "  main.exe --all          : Run both scalability experiments\n";
-            std::cout << "  main.exe <dataset.csv>  : Run Thread Scalability on a specific dataset\n";
+            std::cout << "  main.exe                      : Run full benchmark suite (Thread + Dataset scaling)\n";
+            std::cout << "  main.exe --threads            : Run Thread Scalability analysis (p = 1, 2, 4, 6, 8, 12)\n";
+            std::cout << "  main.exe --datasets           : Run Dataset Scalability analysis (10k, 25k, 50k, 70k)\n";
+            std::cout << "  main.exe --all                : Run both scalability experiments\n";
+            std::cout << "  main.exe -o, --output <file>  : Specify output txt file (default: " << DEFAULT_OUTPUT_FILE << ")\n";
+            std::cout << "  main.exe <dataset.csv>        : Run Thread Scalability on a specific dataset\n";
             return 0;
         }
         else if (arg == "--threads" || arg == "threads" || arg == "-t")
@@ -526,6 +559,16 @@ int main(int argc, char* argv[])
             doThreadScaling = true;
             doDatasetScaling = true;
         }
+        else if ((arg == "-o" || arg == "--output") && i + 1 < argc)
+        {
+            outputFile = argv[++i];
+        }
+        else if (arg.rfind(".csv") != std::string::npos || arg.find(".csv") != std::string::npos)
+        {
+            customDataset = arg;
+            doThreadScaling = true;
+            doDatasetScaling = false;
+        }
         else
         {
             // Custom dataset specified
@@ -533,6 +576,25 @@ int main(int argc, char* argv[])
             doThreadScaling = true;
             doDatasetScaling = false;
         }
+    }
+
+    // Tee std::cout to both console and the output text file
+    ScopedCoutTee tee(std::cout, outputFile);
+
+    unsigned int hwThreads = std::thread::hardware_concurrency();
+
+    std::cout << "========================================================================\n";
+    std::cout << "      PARALLEL RANDOM FOREST BENCHMARK & SCALABILITY SUITE              \n";
+    std::cout << "========================================================================\n";
+    std::cout << "CPU Hardware Concurrency: " << hwThreads << " threads detected\n";
+    std::cout << "Default Thread Counts   : ";
+    for (size_t i = 0; i < THREAD_COUNTS.size(); ++i)
+    {
+        std::cout << THREAD_COUNTS[i] << (i + 1 < THREAD_COUNTS.size() ? ", " : "\n");
+    }
+    if (tee.isOpen())
+    {
+        std::cout << "Output Log File         : " << outputFile << "\n";
     }
 
     // Run Experiment 1: Thread Scalability (Strong Scaling)
@@ -548,6 +610,13 @@ int main(int argc, char* argv[])
         runDatasetScalabilityExperiment(DATASET_PATHS, DATASET_SCALING_THREADS, NUM_TREES, RUNS);
     }
 
-    std::cout << "\nBenchmark complete.\n";
+    std::cout << "\n========================================================================\n";
+    std::cout << "Benchmark complete.\n";
+    if (tee.isOpen())
+    {
+        std::cout << "Experiment results successfully saved to: " << outputFile << "\n";
+    }
+    std::cout << "========================================================================\n";
+
     return 0;
 }
